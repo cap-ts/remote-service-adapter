@@ -188,6 +188,8 @@ Every annotation goes on the definition it describes, in the local (projection) 
 | `@remote.cache: true` / `false`, `@remote.cache.ttl: <seconds>` (`@remote.cache: { ttl: 60 }`) | entity / service | Opt-in cache of reads by key of the entity (service: all its entities); `false` on an entity opts out. For a GROUP BY / DISTINCT entity it also enables the aggregate cache. | [Caching](#-caching) |
 | `@remote.cache.invalidates: [Orders, Items]` (`@remote.cache: { invalidates: [...] }`) | action / function | What a forwarded call drops from the caches and search copies: exactly these entities (`[]`: nothing). Without it a function drops nothing and an action drops its entity (unbound: every cache). | [Actions and functions](#️-actions-and-functions) |
 | `@remote.warmUp`, `@remote.warmUp: { where, every, retry, limit, enabled, search }`, `@remote.warmUp: [ {...}, ... ]` | entity | Read the entity when the server starts and again before the caches the read filled expire, so users find them filled. `where`: a CDS expression or a string; one read per record. `search: 'read'` / `'push'`: keep a copy of the rows for a case-insensitive `$search` on a backend without `tolower`. | [Warm-up](#warm-up-remotewarmup) |
+| `@remote.search.rank`, `@remote.search.rank: { by, columns, orderBy, maxRows }`, `@remote.search.rank: false` | entity | Opt-in: `$search` results ordered by relevance before `$skip` / `$top`; the rows and `$count` stay those of an unranked read. `false` switches off what a projection inherited. | [Relevance ranking](#relevance-ranking) |
+| `@remote.search.score` | virtual element | Filled with the row's 1-based rank in the ranked result when the request has `$search`, else `null`. | [Relevance ranking](#relevance-ranking) |
 | `@remote.search.maxRows: <n>` | entity | Opt-in: a `$search` that matched more than `n` rows of this entity, whose association paths must be resolved, is refused (502) instead of read. | [Reading data](#-reading-data) |
 | `@remote.budget: { requests, rows, seconds }` (`@remote.budget.rows: <n>`), `@remote.budget: false` | service / entity | The request budget of a request the client sends to this service (entity: to this entity), as `cds.query.remote.budget`, which fills the limits it leaves open; `false`: no budget. | [Per service and entity](#per-service-and-entity) |
 | `@remote.maskBackendErrors: true` / `false` | service / entity | Backend error texts masked (or not) for a request the client sends to this service or entity, as `cds.query.remote.maskBackendErrors`. | [Per service and entity](#per-service-and-entity) |
@@ -586,6 +588,67 @@ into a key list; the search then falls back to the bounded local match (see abov
 For a value help over layered entities: keep the searched columns plain (`@cds.search: { ID, Name, ... }` on columns the lowest
 entity has, leave out coded and calculated columns). Flags and other calculated columns may stay in the entity; they are not
 searched and do not slow the search down.
+
+#### Relevance ranking
+
+By default the matches of a `$search` come in the request's `$orderby`, else in key order (CAP's implicit sort): a value
+that starts with the term can be on page 3 behind values that contain it somewhere in the middle. With
+`@remote.search.rank` the matches are ordered by relevance BEFORE `$skip` / `$top` are applied. The set of rows and
+`$count` do not change, only the order.
+
+```cds
+@cds.search: { ID, Name, LongName, Code }
+@remote.search.rank: {
+  by      : ['match', 'position', 'column'],   // criteria, compared in this order
+  columns : [ Code, Name, ID, LongName ],      // column priority
+  orderBy : 'rank'                             // or 'request'
+}
+entity Partners as projection on backend.Partners {
+  *, @remote.search.score virtual null as Relevance : Integer
+};
+```
+
+`$search=ab` on rows whose `Code` is `ABFR`, `VAB`, ... answers `ABFR` (starts with the term) before `VAB` (contains it at
+position 1), before a `LongName` that contains it at position 7, before one at position 19.
+
+| Key | Values | Default |
+| --- | --- | --- |
+| `by` | criteria, compared in this order (see below) | `['match', 'position', 'column']` |
+| `columns` | column priority: these searched columns first, then the other searched columns | the `@cds.search` order, else element order |
+| `orderBy` | `'rank'`: rank first, the request's `$orderby` breaks ties. `'request'`: an explicit `$orderby` first, rank breaks its ties | `'rank'` |
+| `maxRows` | most matches read for ranking a search the backend pages (see below) | 5000 |
+
+| Criterion | Better |
+| --- | --- |
+| `match` | the whole value equals the word < the value starts with it < a word of the value starts with it (a word starts after a space, `-`, `.`, `/`, `(`) < it is contained |
+| `position` | lower start index of that occurrence (0 = first character) |
+| `column` | higher priority of the column (position in `columns`) |
+| `length` | shorter value (closer to the word) |
+| `words` | more words of the term matched (with `OR`) |
+
+- For each word the best column of the row counts. A row with several words (`$search=ab nl`) is as good as its weakest
+  word. A `"phrase"` is one word, words under `NOT` do not count, and `*`, `+`, `%` are plain characters as in the search.
+- Values and words are compared ignoring case: the search decides the set, the rank only orders it.
+- Ties: the request's `$orderby` (with `'rank'`), then the key, so the order is the same on every page.
+- `@remote.search.rank` (no record) uses the defaults. The application default `cds.query.remote.search.rank` takes
+  `true` or the same record (default `false`); the entity's keys win, and `@remote.search.rank: false` switches it off.
+  An unknown criterion or `orderBy` value, or a `maxRows` that is not a positive integer, fails the start of the
+  service. Names in `columns` that are not searched columns are ignored and logged once.
+- `@remote.search.score` on a virtual `Integer` element: the 1-based rank of the row (`$skip` + position on the page)
+  when the request has `$search`, `null` otherwise.
+
+Where the ranking happens:
+
+- A search copy, a search matched here and a JOIN view hold every match already: ranked, then paged. No request more.
+- A search the backend answers with the page (see above): the page is read as before, with the number of matches. All
+  matches on the first page: ranked here, no request more. Up to `maxRows` matches: every match is read once more (in
+  pages), ranked, counted and paged here. More (or a backend that gives no count): the page is read as without ranking
+  and ranked among itself, logged once per entity on `cds.log('remote')`, never an error because of ranking.
+- Layers: CDS copies the annotation to the projections above. A layer whose layer below ranks the same way (same
+  criteria, `orderBy` and column priority) keeps the order it receives; one that ranks otherwise, or ranks over a layer
+  that does not, reads every match from the layer below (up to `maxRows`) and ranks itself; one with
+  `@remote.search.rank: false` asks the layer below not to rank.
+- A count only (`$top=0`) and a read by key are not ranked. Ranking 5000 matches takes a few milliseconds.
 
 ### DISTINCT and GROUP BY
 
@@ -1193,7 +1256,7 @@ shown are the defaults, except `search.maxRows` and `budget`, which have none (t
         "maskBackendErrors": false,
         "audit": false,
         "agentHints": false,
-        "search": { "maxRows": 5000 },
+        "search": { "maxRows": 5000, "rank": false },
         "semiJoin": { "maxRows": 5000, "pageSize": 1000 },
         "join": { "maxRows": 5000 },
         "cache": {
@@ -1231,6 +1294,7 @@ shown are the defaults, except `search.maxRows` and `budget`, which have none (t
 | `cds.query.remote.paging: false` | Every read of all rows of a remote source that is not an aggregation is one request (see `@remote.paging`). Default `true`. |
 | `cds.query.remote.pagesInParallel: <n>` | Requests of one read sent at the same time (default 5; `1` = one at a time): the pages of a full read (DISTINCT / GROUP BY, a filter evaluated in memory, association fetch, unpushed `$search`) after the first page, and the key chunks (200 parents each) of an association-path column fetch or `$expand`. The page size is `@cds.query.limit.max` of the source entity, else of its service, else `cds.query.limit.max`, else 1000. |
 | `cds.query.remote.search.maxRows: <n>` | Opt-in limit for every entity: a `$search` that matched more than `n` rows of an entity whose association paths must be resolved is refused with a 502 naming `$filter` (the paths of every matched row are read before the page is cut). Default: no limit. `@remote.search.maxRows` on an entity wins. |
+| `cds.query.remote.search.rank: true` / `{ by, columns, orderBy, maxRows }` | Relevance ranking of `$search` results for every entity (default `false`); `@remote.search.rank` of an entity wins per key, `false` on it switches it off. See [Relevance ranking](#relevance-ranking). |
 | `cds.query.remote.cache.aggregates: true` | Cache the answers of every GROUP BY / DISTINCT entity (default off), see [Caching](#-caching). |
 | `cds.query.remote.cache.semiJoins: true` | Cache the key sets of filters through associations (default off), see [Caching](#-caching). |
 | `cds.query.remote.semiJoin.maxRows: <n>` | Most target rows a filter through an association reads for its keys (default 5000), see [Filters through associations](#-filters-through-associations). |
@@ -1475,6 +1539,7 @@ attributes, as an OData request would:
 | Keys in a `$filter` | Lists of keys become reads by key (up to 50). |
 | `$expand` / path columns on many rows | One batched request per association / hop and 200 parents; large parent sets mean several requests, sent up to `pagesInParallel` at a time. The association paths of every matched row are read before the page is cut: keep `$search` / `$filter` narrow, or set `search.maxRows` to refuse a search that is too broad. |
 | `$search` without push-down | Bounded at 5000 rows (an answer cut by a page cap within the bound is read in pages); add a `$filter`. |
+| `@remote.search.rank` | Free where every match is read anyway (search copy, local match, JOIN view): a page of tens of thousands of matches costs a few milliseconds, only the first `$skip` + `$top` rows are put in order. A search the backend pages reads every match once more when they are more than the page (at most `maxRows`): keep the term narrow, or use a search copy for a value help. Same settings on every layer: only the lowest one reads. |
 | JOIN views | Each source contributes every row the pushed terms leave (at most `join.maxRows`) and is joined here; filter on plain columns (pushed), read by key (starts at the key's source). |
 | DISTINCT / GROUP BY | Every source row, in pages (the first page with the count, the rest up to `pagesInParallel` at a time); prefer count requests (filter fixing every group column). A page that takes longer than the destination's `requestTimeout` (CAP, default 60000 ms) fails the read: lower the page size.  `$top` / `$skip` / `$orderby` apply to the groups after the aggregation (without `$top`, CAP's default page of groups: set `@cds.query.limit` on an aggregate with more groups); `$count` is the number of groups. |
 | A query's own GROUP BY / aggregates (`$apply`, a handler's or an agent's query) | One read of at most `cds.query.remote.aggregate.maxRows` rows with the count (502 above); a source that answers less per read (a layer below: its `@cds.query.limit.max`) is read again in pages; filter first. A frequent or large aggregation belongs in a `group by` entity (paged, count requests, aggregate cache). |
@@ -1571,7 +1636,9 @@ Pinned by the package's regression tests:
    rows (logged).
 10. **`@remote.warmUp`** reads as the privileged user: entries of entities whose users get a `@restrict ... where` filter
     are not found by them; a write through another instance does not trigger a new warm-up.
-11. **Query semantics** (see `$filter` push-down) are those of the projection pipeline; the WHERE of a JOIN view's
+11. **`@remote.search.rank`** ranks only the page (logged) when a search the backend pages matches more than `maxRows`
+    rows (default 5000) or the backend gives no count: a row on a later page can then rank higher than one on the first.
+12. **Query semantics** (see `$filter` push-down) are those of the projection pipeline; the WHERE of a JOIN view's
     sources and the filters a semi-join plans keep their own push rules. Sub-selects are not supported (501). A sort by
     a column the query computes reads every matching row (at most 5000).
 
